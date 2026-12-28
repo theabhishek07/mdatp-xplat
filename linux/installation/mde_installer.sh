@@ -12,7 +12,7 @@
 #
 #============================================================================
 
-SCRIPT_VERSION="1.2.13" # MDE installer version set this to track the changes in the script used by tools like ansible, MDC etc.
+SCRIPT_VERSION="1.2.21" # MDE installer version set this to track the changes in the script used by tools like ansible, MDC etc.
 ASSUMEYES=-y
 CHANNEL=
 MDE_VERSION=
@@ -27,6 +27,10 @@ INSTALL_MODE=
 DEBUG=0
 VERBOSE=
 PMC_URL=https://packages.microsoft.com/config
+SLES_PROXY_CONFIG=/etc/sysconfig/proxy
+SLES_REPOS_DIR=/etc/zypp/repos.d
+SLES_SOLV_DIR=/var/cache/zypp/solv
+CONFIGURED_REPO_NAME=
 SCALED_VERSION=
 VERSION=
 ONBOARDING_SCRIPT=
@@ -154,7 +158,7 @@ run_quietly()
     # use error_code for script_exit
 
     local -a command_args=()
-    if [[ "${4-}" == "--" ]]; then
+    if [[ "${4-}" == "--" && -n "$1" && -n "$3" ]]; then
         command_args=("$1" "${@:5}")
         local display_command
         printf -v display_command '%q ' "${command_args[@]}"
@@ -162,8 +166,17 @@ run_quietly()
     fi
 
     if [ $# -lt 2 ] || [ $# -gt 3 ]; then
-        log_error "[!] INTERNAL ERROR. run_quietly requires 2 or 3 arguments"
+        log_error "[!] INTERNAL ERROR. run_quietly requires 2 or 3 arguments, or a non-empty executable and error code before --"
         exit 1
+    fi
+
+    if [[ ${#command_args[@]} == 0 ]] && ! parse_command "$1"; then
+        if [[ $# == 3 ]]; then
+            script_exit "$2 (unsupported command syntax)" "$3"
+        else
+            log_error "$2 (unsupported command syntax)"
+        fi
+        return "$ERR_INVALID_ARGUMENTS"
     fi
 
     local out exit_code
@@ -172,13 +185,7 @@ run_quietly()
         log_debug "[>] Running command: $1"
     fi
 
-    if out=$(
-        if [[ ${#command_args[@]} -gt 0 ]]; then
-            "${command_args[@]}"
-        else
-            eval "$1"
-        fi </dev/null 2>&1
-    ); then
+    if out=$("${command_args[@]}" </dev/null 2>&1); then
         exit_code=0
     else
         exit_code=$?
@@ -205,16 +212,120 @@ run_quietly()
     return "$exit_code"
 }
 
+parse_command()
+{
+    # Writes only the caller-local command_args array. This is not a shell.
+    local command_text="$1" token="" quote="" character next
+    local token_started=0 index
+    local LC_ALL=C
+    command_args=()
+
+    for ((index=0; index<${#command_text}; index++)); do
+        character="${command_text:index:1}"
+        case "$quote" in
+            "'")
+                if [[ "$character" == "'" ]]; then
+                    quote=""
+                else
+                    token+="$character"
+                fi
+                ;;
+            '"')
+                case "$character" in
+                    '"') quote="" ;;
+                    \\)
+                        ((index + 1 < ${#command_text})) || return 2
+                        next="${command_text:index+1:1}"
+                        case "$next" in
+                            '$'|'`'|'"'|\\|$'\n')
+                                index=$((index + 1))
+                                [[ "$next" == $'\n' ]] || token+="$next"
+                                ;;
+                            *) token+="$character" ;;
+                        esac
+                        ;;
+                    *) token+="$character" ;;
+                esac
+                ;;
+            "")
+                case "$character" in
+                    ' '|$'\t'|$'\r'|$'\v'|$'\f')
+                        if [[ "$token_started" == 1 ]]; then
+                            command_args+=("$token")
+                            token="" token_started=0
+                        fi
+                        ;;
+                    "'"|'"') quote="$character"; token_started=1 ;;
+                    \\)
+                        index=$((index + 1))
+                        ((index < ${#command_text})) || return 2
+                        next="${command_text:index:1}"
+                        if [[ "$next" != $'\n' ]]; then
+                            token+="$next"
+                            token_started=1
+                        fi
+                        ;;
+                    '$'|'`'|'|'|'&'|';'|'<'|'>'|'('|')'|'{'|'}'|'*'|'?'|'['|']'|'~'|'#'|'!'|$'\n')
+                        return 2
+                        ;;
+                    '=')
+                        if [[ ${#command_args[@]} == 0 && "$token" =~ ^[a-zA-Z_][a-zA-Z_0-9]*\+?$ ]]; then
+                            return 2
+                        fi
+                        token+="$character"
+                        token_started=1
+                        ;;
+                    *) token+="$character"; token_started=1 ;;
+                esac
+                ;;
+        esac
+    done
+    [[ -z "$quote" ]] || return 2
+    if [[ "$token_started" == 1 ]]; then
+        command_args+=("$token")
+    fi
+    [[ ${#command_args[@]} -gt 0 && -n "${command_args[0]}" ]] || return 2
+    return 0
+}
+
 retry_quietly()
 {
     # retry_quietly <retries> <command> <error_msg> [<error_code>]
+    # retry_quietly <retries> <executable> <error_msg> -- [<arg>...]
+    # retry_quietly <retries> <executable> <error_msg> <error_code> -- [<arg>...]
     # Runs <command> up to <retries> times. Per-attempt failures are silent;
     # only the FINAL failure emits log_error/script_exit. This avoids
     # spurious error logs from transient failures that the retry recovers.
 
+    local -a command_args=()
+    if [[ "${4-}" == "--" ]]; then
+        if [[ -z "$2" ]]; then
+            log_error "[!] INTERNAL ERROR. retry_quietly requires 3 or 4 arguments, or a non-empty executable and optional error code before --"
+            exit 1
+        fi
+        command_args=("$2" "${@:5}")
+        local display_command
+        printf -v display_command '%q ' "${command_args[@]}"
+        set -- "$1" "${display_command% }" "$3"
+    elif [[ "${5-}" == "--" && -n "$2" && -n "$4" ]]; then
+        command_args=("$2" "${@:6}")
+        local display_command
+        printf -v display_command '%q ' "${command_args[@]}"
+        set -- "$1" "${display_command% }" "$3" "$4"
+    fi
+
     if [ $# -lt 3 ] || [ $# -gt 4 ]; then
-        log_error "[!] INTERNAL ERROR. retry_quietly requires 3 or 4 arguments"
+        log_error "[!] INTERNAL ERROR. retry_quietly requires 3 or 4 arguments, or a non-empty executable and optional error code before --"
         exit 1
+    fi
+
+    if [[ ${#command_args[@]} == 0 ]] && ! parse_command "$2"; then
+        if [[ $# == 4 ]]; then
+            script_exit "$3 (unsupported command syntax)" "$4"
+        else
+            log_error "$3 (unsupported command syntax)"
+        fi
+        return "$ERR_INVALID_ARGUMENTS"
     fi
 
     local out exit_code=1
@@ -226,7 +337,7 @@ retry_quietly()
             log_debug "[>] Running command: $2"
         fi
 
-        if out=$(eval "$2" </dev/null 2>&1); then
+        if out=$("${command_args[@]}" </dev/null 2>&1); then
             exit_code=0
         else
             exit_code=$?
@@ -662,7 +773,7 @@ verify_supported_distros()
             $is_arm && log_warning "$os_not_supported_msg" || [[ "$VERSION" == 2 ]] || log_warning "$os_not_supported_msg"
             ;;
         azurelinux)
-            [[ "$VERSION" == 3 ]] || log_warning "$os_not_supported_msg"
+            [[ "$major" == 3 || "$major" == 4 ]] || log_warning "$os_not_supported_msg"
             ;;
         *)
             log_warning "[!] Warning: unsupported distro $DISTRO $VERSION"
@@ -966,12 +1077,10 @@ check_if_pkg_is_installed()
 
 check_if_device_is_onboarded()
 {
+    local expected_state="${1:-true}"
     local onboarded
-    onboarded=$(get_health_field "licensed")
-    if [ "$onboarded" = "true" ]; then
-        return 0
-    fi
-    return 1
+    onboarded=$(get_health_field "licensed") || return 1
+    [[ "$onboarded" == "$expected_state" ]]
 }
 
 ensure_mdatp_service_ready()
@@ -1194,6 +1303,118 @@ wait_for_package_manager_to_complete()
     return 1
 }
 
+list_enabled_sles_repos()
+{
+    local repo_file
+    for repo_file in "$@"; do
+        [ -f "$repo_file" ] || continue
+        awk '
+            function emit() {
+                if (enabled && section != "" && section !~ /^-/ && section !~ /[[:cntrl:]]/) print kind "\t" section
+            }
+            { sub(/\r$/, "") }
+            /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
+                emit()
+                section = $0
+                sub(/^[[:space:]]*\[/, "", section)
+                sub(/\][[:space:]]*$/, "", section)
+                enabled = 1
+                kind = "other"
+                next
+            }
+            /^[[:space:]]*enabled[[:space:]]*=/ {
+                val = $0
+                sub(/^[^=]*=[[:space:]]*/, "", val)
+                sub(/[[:space:]]*$/, "", val)
+                if (val == "0" || tolower(val) == "false" || tolower(val) == "no") enabled = 0
+                else enabled = 1
+                next
+            }
+            /^[[:space:]]*baseurl[[:space:]]*=/ {
+                val = $0
+                sub(/^[^=]*=[[:space:]]*/, "", val)
+                if (val ~ /^(file|dir|cd|dvd|iso|hd):/) kind = "local"
+                else if (val ~ /^https?:/) kind = "web"
+                next
+            }
+            END { emit() }
+        ' "$repo_file"
+    done
+}
+
+list_sles_local_repos()
+{
+    local kind alias
+    while IFS=$'\t' read -r kind alias; do
+        if [[ "$kind" == local ]]; then
+            printf '%s\n' "$alias"
+        # Even --no-refresh can fetch metadata if zypper has no cache yet.
+        elif [[ "$kind" == web && "$alias" != */* && -f "$SLES_SOLV_DIR/$alias/solv" ]] &&
+            zypper --non-interactive --no-refresh search --repo "$alias" -x -t package mdatp >/dev/null; then
+            printf '%s\n' "$alias"
+        fi
+    done < <(list_enabled_sles_repos "$SLES_REPOS_DIR"/*.repo)
+}
+
+resolve_sles_mde_repo()
+{
+    [[ -z "$SKIP_PMC_SETUP" ]] || return 1
+    if [[ -n "$CONFIGURED_REPO_NAME" ]]; then
+        printf '%s\n' "$CONFIGURED_REPO_NAME"
+        return 0
+    fi
+    [[ "$CHANNEL" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+    local candidate="packages-microsoft-com-${CHANNEL}" kind alias
+    local -a aliases=()
+    while IFS=$'\t' read -r kind alias; do
+        if [[ "$alias" == "$candidate" ]]; then
+            printf '%s\n' "$alias"
+            return 0
+        fi
+        aliases+=("$alias")
+    done < <(list_enabled_sles_repos "$SLES_REPOS_DIR/$candidate.repo")
+    # The filename is conventional; the section header is the zypper alias.
+    if [[ ${#aliases[@]} == 1 ]]; then
+        printf '%s\n' "${aliases[0]}"
+        return 0
+    fi
+    return 1
+}
+
+refresh_sles_mde_repo()
+{
+    if [[ -n "$CONFIGURED_REPO_NAME" || "${sles_repo_refreshed:-0}" == 1 ]] ||
+        [[ "$INSTALL_MODE" != u && "$INSTALL_MODE" != d ]]; then
+        return 0
+    fi
+    local repo_name
+    repo_name=$(resolve_sles_mde_repo) || return 0
+    retry_quietly 2 zypper "[!] unable to refresh the repos properly" -- \
+        --non-interactive refresh "$repo_name" >&2 ||
+        return "$ERR_FAILED_REPO_SETUP"
+    sles_repo_refreshed=1
+}
+
+query_sles_mde_package()
+{
+    if [[ "${sles_mde_package_query+x}" == x ]]; then
+        printf '%s\n' "$sles_mde_package_query"
+        return 0
+    fi
+
+    local repo_name
+    if repo_name=$(resolve_sles_mde_repo); then
+        zypper --non-interactive --no-refresh search --repo "$repo_name" -s mdatp
+    else
+        local status=0
+        zypper --non-interactive --no-refresh search -s mdatp || status=$?
+        if [[ $status == 106 && ${1:-} == validate && $INSTALL_MODE == i && -z $SKIP_PMC_SETUP ]]; then
+            return 0
+        fi
+        return "$status"
+    fi
+}
+
 get_all_mde_version_from_channel()
 {
     if [ -n "$ALL_MDE_VERSIONS" ]; then
@@ -1217,7 +1438,7 @@ get_all_mde_version_from_channel()
     elif [ "$PKG_MGR" = "dnf" ]; then
         search_command='dnf $ASSUMEYES search --showduplicates mdatp 2>/dev/null'
     elif [ "$PKG_MGR" = "zypper" ]; then
-        search_command='zypper search -s mdatp 2>/dev/null'
+        search_command='query_sles_mde_package 2>/dev/null'
     fi
 
     local channel_filter=""
@@ -1358,6 +1579,13 @@ validate_mde_version()
         return $ERR_INVALID_ARGUMENTS
     fi
 
+    local sles_mde_package_query
+    if [[ "$PKG_MGR" == zypper ]]; then
+        refresh_sles_mde_repo || return "$?"
+        sles_mde_package_query=$(query_sles_mde_package validate 2>/dev/null) ||
+            return "$ERR_MDE_VERSION_NOT_FOUND"
+    fi
+
     if [ -z "$SKIP_MDE_SUPPORT_WINDOW_CHECK" ] && [ -n "$PRE_REQ_CHECK" ]; then #Set as env variable
         exit_if_version_is_older "$MDE_VERSION"
     fi
@@ -1394,11 +1622,10 @@ validate_mde_version()
     elif [ "$PKG_MGR" = "dnf" ]; then
         search_command='dnf $ASSUMEYES search --showduplicates mdatp -y 2>/dev/null | grep "$version"  &> /dev/null'
     elif [ "$PKG_MGR" = "zypper" ]; then
-        search_command='zypper search -s mdatp 2>/dev/null | grep "$version"  &> /dev/null'
+        search_command='query_sles_mde_package 2>/dev/null | grep "$version"  &> /dev/null'
     fi
 
-    eval $search_command
-    if [ $? -eq 0 ]; then
+    if ( set -o pipefail; eval "$search_command" ); then
         echo "${prefix}${version}"
     else
         echo ""
@@ -1476,7 +1703,7 @@ handle_custom_installation()
     # Check that the directory exists and has the right access permission
     if [ ! -d "$INSTALL_PATH" ]; then
         log_info "[>] INSTALL_PATH=$INSTALL_PATH does not exist, creating it."
-        mkdir -p "$INSTALL_PATH" || script_exit "Failed to create directory $INSTALL_PATH" $ERR_INSTALL_PATH_SETUP
+        (umask 022 && mkdir -p "$INSTALL_PATH") || script_exit "Failed to create directory $INSTALL_PATH" $ERR_INSTALL_PATH_SETUP
     fi
     
     local installation_path="$INSTALL_PATH/microsoft_mdatp"
@@ -1484,7 +1711,7 @@ handle_custom_installation()
     chmod 755 "$installation_path" || script_exit "Failed to set permissions on $installation_path" $ERR_INSTALL_PATH_PERMISSIONS
     local mde_config_dir="${MDE_CONFIG_DIR:-/etc/opt/microsoft/mdatp}"
     local mde_config_path="$mde_config_dir/mde_path.json"
-    mkdir -p $mde_config_dir || script_exit "Failed to create directory mde_config_dir" $ERR_INSTALL_PATH_SETUP
+    (umask 022 && mkdir -p "$mde_config_dir") || script_exit "Failed to create directory mde_config_dir" $ERR_INSTALL_PATH_SETUP
 
     # Create a JSON file to set the installation path
     echo "{\"path\": \"$installation_path\"}" > $mde_config_path || script_exit "Failed to write installation path to JSON file" $ERR_INSTALL_PATH_SETUP
@@ -1493,8 +1720,8 @@ handle_custom_installation()
     # Create a symlink to the installation path
     local src_path="/opt/microsoft/mdatp"
     local target_path="$installation_path/opt/microsoft/mdatp"
-    mkdir -p "$(dirname "$src_path")" || script_exit "Failed to create directory for symlink source path" $ERR_INSTALL_PATH_SETUP
-    mkdir -p "$target_path" || script_exit "Failed to create directory for symlink target path" $ERR_INSTALL_PATH_SETUP
+    (umask 022 && mkdir -p "$(dirname "$src_path")") || script_exit "Failed to create directory for symlink source path" $ERR_INSTALL_PATH_SETUP
+    (umask 022 && mkdir -p "$target_path") || script_exit "Failed to create directory for symlink target path" $ERR_INSTALL_PATH_SETUP
     create_sym_link "$src_path" "$target_path" || script_exit "Failed to create symlink from $src_path to $target_path" $ERR_INSTALL_PATH_SETUP
 }
 
@@ -1560,7 +1787,7 @@ write_mdc_installation_state()
         "$(< "$state_file")" = "$contents" ]]; then
         return 0
     fi
-    if ! mkdir -p "$state_dir" || ! temporary_file=$(mktemp "$state_file.XXXXXX"); then
+    if ! (umask 022 && mkdir -p "$state_dir") || ! temporary_file=$(mktemp "$state_file.XXXXXX"); then
         log_error "[x] Unable to create MDC provisioning temporary file"
         return 1
     fi
@@ -1589,30 +1816,14 @@ install_on_debian()
         ### Configure the repository ###
         log_info "[>] configuring the repository"
 
-        rm -f microsoft.list > /dev/null
-        run_quietly "curl -fsS -o microsoft.list $PMC_URL/$DISTRO/$SCALED_VERSION/$CHANNEL.list" "unable to fetch repo list" $ERR_FAILED_REPO_SETUP
-        run_quietly "mv ./microsoft.list /etc/apt/sources.list.d/microsoft-$CHANNEL.list" "unable to copy repo to location" $ERR_FAILED_REPO_SETUP
-
-        ### Fetch the gpg key ###
-        local gpg_key_file="/usr/share/keyrings/microsoft-prod.gpg"
-        if { [ "$DISTRO" = "ubuntu" ] && [ "$VERSION" = "24.04" ]; } || { [ "$DISTRO" = "debian" ] && [ "$VERSION" = "12" ]; }; then
-            if [ ! -f "$gpg_key_file" ]; then
-                run_quietly "curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o $gpg_key_file" "unable to fetch the gpg key" $ERR_FAILED_REPO_SETUP
-            fi
-            if [ -f "$gpg_key_file" ]; then
-                run_quietly "chmod o+r $gpg_key_file" "unable to set read permission on gpg key" $ERR_FAILED_REPO_SETUP
-            fi
-        elif { [ "$DISTRO" = "debian" ] && [ "$VERSION" = "13" ]; } || { [ "$DISTRO" = "ubuntu" ] && [ "$VERSION" = "26.04" ]; }; then
-            if [ -f "$gpg_key_file" ]; then
-                run_quietly "rm -f $gpg_key_file" "unable to remove existing microsoft-prod.gpg" $ERR_FAILED_REPO_SETUP
-            fi
-            run_quietly "curl -fsSL https://packages.microsoft.com/keys/microsoft-2025.asc | gpg --dearmor -o $gpg_key_file" "unable to fetch the gpg key" $ERR_FAILED_REPO_SETUP
-            if [ -f "$gpg_key_file" ]; then
-                run_quietly "chmod o+r $gpg_key_file" "unable to set read permission on gpg key" $ERR_FAILED_REPO_SETUP
-            fi        
-        else
-            run_quietly "curl -s https://packages.microsoft.com/keys/microsoft.asc | apt-key add -" "unable to fetch the gpg key" $ERR_FAILED_REPO_SETUP
-        fi
+        (
+            local repo_list
+            repo_list=$(mktemp) || script_exit "unable to create temporary repo list" "$ERR_FAILED_REPO_SETUP"
+            trap 'rm -f "$repo_list"' EXIT
+            run_quietly curl "unable to fetch repo list" "$ERR_FAILED_REPO_SETUP" -- -fsS -o "$repo_list" "$PMC_URL/$DISTRO/$SCALED_VERSION/$CHANNEL.list"
+            import_pmc_gpg_key || exit "$?"
+            run_quietly install "unable to copy repo to location" "$ERR_FAILED_REPO_SETUP" -- -m 0644 "$repo_list" "/etc/apt/sources.list.d/microsoft-$CHANNEL.list"
+        ) || exit "$?"
         retry_quietly 2 "apt-get update" "[!] unable to refresh the repos properly"
     else
         # Try to install/find curl, don't exit the script if it fails.
@@ -1715,6 +1926,13 @@ install_on_mariner()
     log_info "[v] Installation complete!"
 }
 
+write_azure_linux_beta_repository()
+(
+    set -o pipefail
+    printf '[%s]\nname=Azure Linux 4.0 Beta Microsoft (insiders-slow)\nbaseurl=%s\nenabled=1\ngpgcheck=1\ngpgkey=%s\n' \
+        "$1" "$2" "$3" | install -m 0644 /dev/stdin "$4"
+)
+
 install_on_azurelinux()
 {
     local packages=()
@@ -1724,30 +1942,39 @@ install_on_azurelinux()
     retry_quietly 2 "dnf -y makecache" "[!] unable to refresh the repos properly"
 
     if [ -z "$SKIP_PMC_SETUP" ]; then 
-        # To use config-manager plugin, install dnf-plugins-core package
-        run_quietly "$PKG_MGR_INVOKER install dnf-plugins-core" "failed to install dnf-plugins-core"
+        if [[ "$VERSION" != 4* ]]; then
+            # To use config-manager plugin, install dnf-plugins-core package
+            run_quietly "$PKG_MGR_INVOKER install dnf-plugins-core" "failed to install dnf-plugins-core"
+        fi
 
         ### Configure the repository ###
         log_info "[>] configuring the repository"
 
-        if [ "$VERSION" = "4.0" ]; then
-            # Azure Linux 4.0 packages are currently published only to the
-            # insiders-slow beta repository on packages.microsoft.com. The repo
-            # is configured manually here (gpgkey is auto-imported by dnf on
-            # first use, consistent with how the azurelinux-repos-* packages
-            # provide trusted keys on Azure Linux 3).
+        if [[ "$VERSION" == 4* ]]; then
+            local beta_repo_name="azurelinux-4.0-beta-microsoft-${ARCHITECTURE}"
+            local beta_repo_file="/etc/yum.repos.d/${beta_repo_name}.repo"
+            local -a dnf_args=()
+            [[ -n "$ASSUMEYES" ]] && dnf_args+=("$ASSUMEYES")
 
-            if [ "$CHANNEL" != "insiders-slow" ]; then
-                script_exit "Invalid channel: $CHANNEL. Available channel for $DISTRO_FAMILY $VERSION is insiders-slow only." $ERR_INVALID_CHANNEL
-            fi
-
-            # Repo name/baseurl are architecture specific (x86_64 or aarch64).
-            local al4_repo_name="azurelinux-4.0-beta-microsoft-${ARCHITECTURE}"
-            local al4_repo_file="/etc/yum.repos.d/${al4_repo_name}.repo"
-            local al4_base_url="https://packages.microsoft.com/yumrepos/${al4_repo_name}/"
-            local ms_gpg_key="https://packages.microsoft.com/keys/microsoft.asc"
-
-            run_quietly "printf '[%s]\nname=Azure Linux 4.0 Beta Microsoft (insiders-slow)\nbaseurl=%s\nenabled=1\ngpgcheck=1\ngpgkey=%s\n' '$al4_repo_name' '$al4_base_url' '$ms_gpg_key' > '$al4_repo_file'" "unable to configure the Azure Linux 4.0 beta repository" $ERR_FAILED_REPO_SETUP
+            case "$CHANNEL" in
+                prod)
+                    local -a dnf_bootstrap_args=("${dnf_args[@]}")
+                    if [ -f "$beta_repo_file" ]; then
+                        dnf_bootstrap_args+=(--disablerepo="$beta_repo_name")
+                    fi
+                    run_quietly "$PKG_MGR" "unable to install azurelinux-repos" $ERR_FAILED_REPO_SETUP -- "${dnf_bootstrap_args[@]}" install azurelinux-repos dnf5-plugins
+                    run_quietly "$PKG_MGR" "unable to enable azurelinux-microsoft repo" $ERR_FAILED_REPO_SETUP -- "${dnf_bootstrap_args[@]}" config-manager setopt azurelinux-microsoft.enabled=1
+                    run_quietly rm "unable to remove the Azure Linux 4.0 beta repository" "$ERR_FAILED_REPO_SETUP" -- -f "$beta_repo_file"
+                    ;;
+                insiders-slow)
+                    run_quietly write_azure_linux_beta_repository "unable to configure the Azure Linux 4.0 beta repository" "$ERR_FAILED_REPO_SETUP" -- \
+                        "$beta_repo_name" "https://packages.microsoft.com/yumrepos/${beta_repo_name}/" \
+                        "file:///etc/pki/rpm-gpg/RPM-GPG-KEY-azurelinux-\$releasever-\$basearch" "$beta_repo_file"
+                    ;;
+                *)
+                    script_exit "Invalid channel: $CHANNEL. Available channels for $DISTRO_FAMILY $VERSION are prod and insiders-slow." $ERR_INVALID_CHANNEL
+                    ;;
+            esac
         elif [ "$CHANNEL" = "prod" ]; then
             run_quietly "$PKG_MGR_INVOKER install azurelinux-repos-ms-non-oss" "unable to install azurelinux-repos-ms-non-oss"
             run_quietly "$PKG_MGR_INVOKER config-manager --enable azurelinux-official-ms-non-oss" "unable to enable ms-non-oss repo"
@@ -1852,6 +2079,8 @@ install_on_fedora()
             effective_distro="$DISTRO"
         fi
 
+        import_pmc_gpg_key || exit "$?"
+
         # Configure repository if it does not exist
         $PKG_MGR -q repolist "$repo_name" | grep "$repo_name"
         found_repo=$?
@@ -1876,19 +2105,6 @@ install_on_fedora()
             else
                 run_quietly "yum-config-manager --add-repo=$PMC_URL/$effective_distro/$SCALED_VERSION/$CHANNEL.repo" "Unable to fetch the repo" $ERR_FAILED_REPO_SETUP
             fi
-
-            ### Fetch the gpg key ###
-            # Fedora installs from its native PMC repo validate packages against
-            # the 2025-rotated Microsoft signing key; older RPM distros keep the
-            # long-standing key. Gate on fedora_uses_native_repo (VERSION >= 43)
-            # rather than an exact 43 match so the key stays aligned with the
-            # repo-routing threshold as the bound widens.
-            local gpg_key_url="https://packages.microsoft.com/keys/microsoft.asc"
-            if [ "$DISTRO" = "fedora" ] && fedora_uses_native_repo; then
-                gpg_key_url="https://packages.microsoft.com/keys/microsoft-2025.asc"
-            fi
-            run_quietly "curl $gpg_key_url > microsoft.asc" "unable to fetch gpg key" $ERR_FAILED_REPO_SETUP
-            run_quietly "rpm --import microsoft.asc" "unable to import gpg key" $ERR_FAILED_REPO_SETUP
         fi
 
         # A prior --clean/--remove can leave the PMC repo present but disabled.
@@ -1950,17 +2166,59 @@ install_on_fedora()
     log_info "[v] Installation complete!"
 }
 
+import_sles_key()
+(
+    local line field value enabled='' proxy='' bypass=''
+    if [[ -z ${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-} && -f $SLES_PROXY_CONFIG ]]; then
+        # YaST stores literal assignments, not a script to execute as root.
+        while read -r line || [[ -n $line ]]; do
+            [[ $line =~ ^(PROXY_ENABLED|HTTPS_PROXY|NO_PROXY)[[:blank:]]*=[[:blank:]]*(.*)$ ]] || continue
+            field=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+            case "$value" in \"*\"|\'*\') value=${value:1:-1} ;; esac
+            case "$field" in
+                PROXY_ENABLED) enabled=$value ;;
+                HTTPS_PROXY) proxy=$value ;;
+                NO_PROXY) bypass=${value//[[:blank:]]/,} ;;
+            esac
+        done < "$SLES_PROXY_CONFIG" || return 1
+        if [[ $enabled == yes && -n $proxy ]]; then
+            export https_proxy="$proxy"
+            if [[ -z ${no_proxy:-}${NO_PROXY:-} ]]; then export no_proxy="$bypass"; fi
+        fi
+    fi
+    # RPM's URL helper can echo a malformed credential-bearing proxy in its diagnostics.
+    rpm --import "$1" >/dev/null 2>&1
+)
+
+# Called indirectly by run_quietly so failures retain its installer exit codes.
+# shellcheck disable=SC2317
+install_sles_package()
+{
+    local package=$1 version=$2 repo=$3 status=0 was_installed=0
+    shift 3
+    rpm -q --quiet "$package" && was_installed=1
+    zypper --non-interactive --no-refresh install "$@" "${repo:+$repo:}$package$version" || status=$?
+    # 106: zypper skipped another repository it could not refresh, e.g. one whose key is not trusted.
+    [[ $status == 106 && $INSTALL_MODE == i && -z $SKIP_PMC_SETUP && $was_installed == 0 ]] || return "$status"
+    rpm -q --quiet "$package$version" || return "$status"
+    # fd 3 is the caller's stderr, outside run_quietly's capture.
+    _log "WARN " "stderr" "[!] Warning: zypper skipped repositories that failed to refresh (run 'zypper refresh' for details); continuing" 2>&3
+    return 0
+}
+
 install_on_sles()
 {
-    local packages=()
+    local packages=(curl)
     local pkg_version=
     local repo=packages-microsoft-com
     local ZYPP_LOCK_TIMEOUT=120
+    CONFIGURED_REPO_NAME=
     export ZYPP_LOCK_TIMEOUT
 
-    retry_quietly 2 "zypper --non-interactive --gpg-auto-import-keys refresh" "[!] unable to refresh the repos properly"
+    if [[ -z "$SKIP_PMC_SETUP" ]] && ! check_if_pkg_is_installed curl; then
+        retry_quietly 2 "zypper --non-interactive refresh" "[!] unable to refresh the repos properly"
+    fi
 
-    packages=(curl)
     if [ -z "$SKIP_PMC_SETUP" ]; then 
         install_required_pkgs "${packages[@]}"
 
@@ -1971,6 +2229,7 @@ install_on_sles()
 
         ### Configure the repository ###
         local repo_name=${repo}-${CHANNEL}
+        CONFIGURED_REPO_NAME="$repo_name"
 
         # add repository if it does not exist
         lines=$($PKG_MGR_INVOKER lr | grep "$repo_name" | wc -l)
@@ -1982,17 +2241,27 @@ install_on_sles()
             log_info "[i] repository already configured"
         fi
 
-        ### Best-effort, idempotent import of the Microsoft GPG key (zypper --gpg-auto-import-keys retries as a fallback).
+        ### Best-effort import of the Microsoft GPG key; zypper does not trust repository keys automatically.
         if [[ "$DISTRO" =~ ^(sles|sle-hpc|sles_sap)$ ]] && [[ "$VERSION" == 16* ]]; then
-            run_quietly "rpm --import https://packages.microsoft.com/keys/microsoft-2025.asc" "[!] unable to fetch gpg key (continuing; zypper auto-import will retry)"
+            run_quietly "import_sles_key https://packages.microsoft.com/keys/microsoft-2025.asc" "[!] unable to fetch gpg key (continuing; check connectivity or use --https-proxy)"
         else
-            run_quietly "rpm --import https://packages.microsoft.com/keys/microsoft.asc" "[!] unable to fetch gpg key (continuing; zypper auto-import will retry)"
+            run_quietly "import_sles_key https://packages.microsoft.com/keys/microsoft.asc" "[!] unable to fetch gpg key (continuing; check connectivity or use --https-proxy)"
         fi
 
-        retry_quietly 2 "zypper --non-interactive --gpg-auto-import-keys refresh" "[!] unable to refresh the repos properly"
+        retry_quietly 2 zypper "[!] unable to refresh the repos properly" "$ERR_FAILED_REPO_SETUP" -- \
+            --non-interactive refresh "$repo_name"
     else
-        # Try to install/find packages, don't exit the script if it fails.
-        install_required_pkgs --no-exit "${packages[@]}"
+        local -a local_repos=()
+        local local_repo
+        while IFS= read -r local_repo; do
+            [[ -n "$local_repo" ]] && local_repos+=("$local_repo")
+        done < <(list_sles_local_repos)
+        if [[ ${#local_repos[@]} -gt 0 ]]; then
+            retry_quietly 2 zypper "[!] unable to refresh the repos properly" -- \
+                --non-interactive refresh "${local_repos[@]}"
+        fi
+        # Try to install/find packages without refreshing remote repos, don't exit if it fails.
+        PKG_MGR_INVOKER="$PKG_MGR_INVOKER --no-refresh" install_required_pkgs --no-exit "${packages[@]}"
         if ! wait_for_package_manager_to_complete; then
             script_exit "Package manager remained busy after 120 seconds" $ERR_INSTALLATION_FAILED
             return "$ERR_INSTALLATION_FAILED"
@@ -2022,9 +2291,9 @@ install_on_sles()
     log_info "[>] installing MDE"
 
     if [ -z "$repo_name" ]; then
-        run_quietly "$PKG_MGR_INVOKER --gpg-auto-import-keys install $ASSUMEYES mdatp$version" "[!] failed to install MDE" $ERR_INSTALLATION_FAILED
+        run_quietly "$PKG_MGR_INVOKER --no-refresh install $ASSUMEYES mdatp$version" "[!] failed to install MDE" $ERR_INSTALLATION_FAILED
     else
-        run_quietly "$PKG_MGR_INVOKER --gpg-auto-import-keys install $ASSUMEYES ${repo_name}:mdatp$version" "[!] failed to install MDE" $ERR_INSTALLATION_FAILED
+        run_quietly install_sles_package "[!] failed to install MDE" "$ERR_INSTALLATION_FAILED" -- mdatp "$version" "$repo_name" ${ASSUMEYES:+"$ASSUMEYES"} 3>&2
     fi
 
     sleep 5
@@ -2134,6 +2403,7 @@ upgrade_mdatp()
     VERSION_BEFORE_UPDATE=$(get_mdatp_version)
     log_info "[i] Current $VERSION_BEFORE_UPDATE"
 
+    local sles_repo_refreshed=0
     local version=""
     if [ ! -z "$MDE_VERSION" ]; then
         version=$(validate_mde_version)
@@ -2144,6 +2414,11 @@ upgrade_mdatp()
         if [ -z "$version" ]; then
             script_exit "Couldn't find the version $MDE_VERSION for channel $CHANNEL. Aborting upgrade" $ERR_INSTALLATION_FAILED
         fi
+        if [[ "$PKG_MGR" == zypper ]] && resolve_sles_mde_repo >/dev/null; then
+            sles_repo_refreshed=1
+        fi
+    elif [[ "$PKG_MGR" == zypper ]]; then
+        refresh_sles_mde_repo || script_exit "Unable to refresh MDE repository" "$ERR_FAILED_REPO_SETUP"
     fi
 
     current_version=$(echo "$VERSION_BEFORE_UPDATE" | sed 's/^[ \t\n]*//;s/[ \t\n]*$//' | awk '{print $NF}' | awk -F. '{ printf("%d%05d%05d\n", $1,$2,$3); }')
@@ -2155,8 +2430,12 @@ upgrade_mdatp()
         script_exit "For upgrade the requested version[$MDE_VERSION] should be newer than current version[$VERSION_BEFORE_UPDATE]. If you want to move to an older version instead, retry with --downgrade flag"
     fi
 
+    local pkg_mgr_invoker="$PKG_MGR_INVOKER"
+    if [[ "$PKG_MGR" == zypper && "$sles_repo_refreshed" == 1 ]]; then
+        pkg_mgr_invoker="$PKG_MGR_INVOKER --no-refresh"
+    fi
     write_mdc_installation_state || log_warning "[!] Unable to persist MDC provisioning state; continuing installation"
-    run_quietly "$PKG_MGR_INVOKER $1 mdatp$version" "Unable to upgrade MDE" $ERR_INSTALLATION_FAILED
+    run_quietly "$pkg_mgr_invoker $1 mdatp$version" "Unable to upgrade MDE" $ERR_INSTALLATION_FAILED
 
     VERSION_AFTER_UPDATE=$(get_mdatp_version)
     if [ "$VERSION_BEFORE_UPDATE" = "$VERSION_AFTER_UPDATE" ]; then
@@ -2190,6 +2469,57 @@ rhel6_supported_version()
     done
     return 1    
 }
+
+# Selects the PMC key for repository setup and connectivity checks.
+# Debian 13, Ubuntu 26.04, SLES 16 and native Fedora repositories use the
+# 2025 key; older distro/repository combinations use the original key.
+get_pmc_key_url()
+{
+    if { [ "$DISTRO" = "debian" ] && [ "$VERSION" = "13" ]; } \
+        || { [ "$DISTRO" = "ubuntu" ] && [ "$VERSION" = "26.04" ]; } \
+        || { [[ "$DISTRO" =~ ^(sles|sle-hpc|sles_sap)$ ]] && [[ "$VERSION" == 16* ]]; } \
+        || { [ "$DISTRO" = "fedora" ] && fedora_uses_native_repo; }; then
+        echo "https://packages.microsoft.com/keys/microsoft-2025.asc"
+    else
+        echo "https://packages.microsoft.com/keys/microsoft.asc"
+    fi
+}
+
+import_pmc_gpg_key()
+(
+    if [[ "$DISTRO_FAMILY" != "debian" && "$DISTRO_FAMILY" != "fedora" ]]; then
+        script_exit "INTERNAL ERROR. unsupported PMC key import family: $DISTRO_FAMILY" "$ERR_INTERNAL"
+    fi
+
+    local gpg_key_file="/usr/share/keyrings/microsoft-prod.gpg"
+    if [[ "$DISTRO_FAMILY" == "debian" ]] \
+        && { [[ "$DISTRO" == "debian" && "$VERSION" == "12" ]] \
+            || [[ "$DISTRO" == "ubuntu" && "$VERSION" == "24.04" ]]; } \
+        && [[ -s "$gpg_key_file" ]]; then
+        run_quietly chmod "unable to set read permission on gpg key" "$ERR_FAILED_REPO_SETUP" -- o+r "$gpg_key_file"
+        return
+    fi
+
+    local url tmp
+    url=$(get_pmc_key_url)
+    tmp=$(mktemp -d) || script_exit "unable to create temporary key directory" "$ERR_FAILED_REPO_SETUP"
+    trap 'rm -rf "$tmp"' EXIT
+
+    log_info "[>] PMC request: $url"
+    run_quietly curl "unable to fetch the gpg key" "$ERR_FAILED_REPO_SETUP" -- -fsSL -o "$tmp/microsoft.asc" "$url"
+
+    if [[ "$DISTRO_FAMILY" == "debian" ]]; then
+        if [[ "$DISTRO" == "debian" && ( "$VERSION" == "12" || "$VERSION" == "13" ) ]] \
+            || [[ "$DISTRO" == "ubuntu" && ( "$VERSION" == "24.04" || "$VERSION" == "26.04" ) ]]; then
+            run_quietly gpg "unable to dearmor the gpg key" "$ERR_FAILED_REPO_SETUP" -- --batch --yes --dearmor -o "$tmp/microsoft.gpg" "$tmp/microsoft.asc"
+            run_quietly install "unable to install the gpg key" "$ERR_FAILED_REPO_SETUP" -- -m 0644 "$tmp/microsoft.gpg" "$gpg_key_file"
+        else
+            run_quietly apt-key "unable to import gpg key" "$ERR_FAILED_REPO_SETUP" -- add "$tmp/microsoft.asc"
+        fi
+    else
+        run_quietly rpm "unable to import gpg key" "$ERR_FAILED_REPO_SETUP" -- --import "$tmp/microsoft.asc"
+    fi
+)
 
 # Returns 0 (true) when the current Fedora VERSION has a dedicated
 # packages.microsoft.com/fedora/<version> repo populated in PMC. Older Fedora
@@ -2422,7 +2752,7 @@ offboard_device()
 {
     exit_if_mde_not_installed
 
-    if ! check_if_device_is_onboarded; then
+    if check_if_device_is_onboarded false; then
         log_info "[i] MDE already offboarded"
         return
     fi
@@ -2462,7 +2792,7 @@ offboard_device()
         sleep 10 # Delay for 10 seconds before checking the license status
 
         # Check if licensed field is false
-        if ! check_if_device_is_onboarded; then
+        if check_if_device_is_onboarded false; then
             license_found=false
             break
         fi
@@ -2526,7 +2856,7 @@ set_device_tags()
 
             if [ $tag_exists -eq 0 ]; then
                 log_debug "[>] setting tag: ($tag_key, $tag_value)"
-                retry_quietly 2 "mdatp edr tag set --name $tag_key --value $tag_value" "failed to set tag" $ERR_PARAMETER_SET_FAILED
+                retry_quietly 2 mdatp "failed to set tag" "$ERR_PARAMETER_SET_FAILED" -- edr tag set --name "$tag_key" --value "$tag_value"
             fi
         else
             script_exit "invalid tag name: $tag_key. supported tags: GROUP, SecurityWorkspaceId, AzureResourceId and SecurityAgentId" $ERR_TAG_NOT_SUPPORTED
